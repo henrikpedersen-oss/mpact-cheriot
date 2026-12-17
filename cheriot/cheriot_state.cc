@@ -417,12 +417,7 @@ void CheriotState::LoadCapability(const Instruction* instruction,
   }
   // Forward the load.
   tagged_memory_->Load(address, db, tags, child, context);
-  if (!tracing_active_) return;
-  load_address_ = address;
-  load_db_ = db;
-  load_db_->IncRef();
-  load_tags_ = tags;
-  load_tags_->IncRef();
+  if (tracing_active_ && instruction != nullptr) RecordLoad(address, db, tags);
 }
 
 void CheriotState::StoreCapability(const Instruction* instruction,
@@ -447,12 +442,9 @@ void CheriotState::StoreCapability(const Instruction* instruction,
   }
   // Forward the store.
   tagged_memory_->Store(address, db, tags);
-  if (!tracing_active_) return;
-  store_address_ = address;
-  store_db_ = db;
-  store_db_->IncRef();
-  store_tags_ = tags;
-  store_tags_->IncRef();
+  if (tracing_active_ && instruction != nullptr) {
+    RecordStore(address, db, tags);
+  }
 }
 
 void CheriotState::LoadMemory(const Instruction* inst, uint64_t address,
@@ -466,11 +458,7 @@ void CheriotState::LoadMemory(const Instruction* inst, uint64_t address,
   }
   // Forward the load.
   tagged_memory_->Load(address, db, child_inst, context);
-  if (!tracing_active_) return;
-  load_address_ = address;
-  load_db_ = db;
-  load_db_->IncRef();
-  load_tags_ = nullptr;
+  if (tracing_active_ && inst != nullptr) RecordLoad(address, db, nullptr);
 }
 
 void CheriotState::LoadMemory(const Instruction* inst, DataBuffer* address_db,
@@ -507,11 +495,7 @@ void CheriotState::StoreMemory(const Instruction* inst, uint64_t address,
   }
   // Forward the store.
   tagged_memory_->Store(address, db);
-  if (!tracing_active_) return;
-  store_address_ = address;
-  store_db_ = db;
-  store_db_->IncRef();
-  store_tags_ = nullptr;
+  if (tracing_active_ && inst != nullptr) RecordStore(address, db, nullptr);
 }
 
 void CheriotState::StoreMemory(const Instruction* inst, DataBuffer* address_db,
@@ -537,6 +521,42 @@ void CheriotState::StoreMemory(const Instruction* inst, DataBuffer* address_db,
   }
   // Forward the store.
   tagged_memory_->Store(address_db, mask_db, el_size, db);
+}
+
+// Holds the last load of an instruction for the tracer, releasing any earlier
+// one. tags is null for a non-capability load.
+void CheriotState::RecordLoad(uint64_t address, DataBuffer* db,
+                              DataBuffer* tags) {
+  ReleaseLoad();
+  load_address_ = address;
+  load_db_ = db;
+  load_db_->IncRef();
+  load_tags_ = tags;
+  if (load_tags_ != nullptr) load_tags_->IncRef();
+}
+
+void CheriotState::RecordStore(uint64_t address, DataBuffer* db,
+                               DataBuffer* tags) {
+  ReleaseStore();
+  store_address_ = address;
+  store_db_ = db;
+  store_db_->IncRef();
+  store_tags_ = tags;
+  if (store_tags_ != nullptr) store_tags_->IncRef();
+}
+
+void CheriotState::ReleaseLoad() {
+  if (load_db_ != nullptr) load_db_->DecRef();
+  if (load_tags_ != nullptr) load_tags_->DecRef();
+  load_db_ = nullptr;
+  load_tags_ = nullptr;
+}
+
+void CheriotState::ReleaseStore() {
+  if (store_db_ != nullptr) store_db_->DecRef();
+  if (store_tags_ != nullptr) store_tags_->DecRef();
+  store_db_ = nullptr;
+  store_tags_ = nullptr;
 }
 
 void CheriotState::DbgStoreMemory(uint64_t address, DataBuffer* db) {
@@ -627,6 +647,7 @@ void CheriotState::Trap(bool is_interrupt, uint64_t trap_value,
                         const Instruction* inst) {
   // LOG(INFO) << "Trap: " << std::hex << is_interrupt << " " << trap_value
   //  << " " << exception_code << " " << epc;  // Call the handler.
+  if (tracing_active_) trap_attempted_ = true;
   if (on_trap_ != nullptr) {
     bool res = on_trap_(is_interrupt, trap_value, exception_code, epc, inst);
     // If the handler returns true, the trap has been handled. Just return.

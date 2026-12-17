@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "absl/container/flat_hash_map.h"
+#include "absl/container/flat_hash_set.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
@@ -30,6 +31,7 @@
 #include "cheriot/cheriot_debug_interface.h"
 #include "cheriot/cheriot_register.h"
 #include "cheriot/cheriot_state.h"
+#include "cheriot/cheriot_trace_memory.h"
 #include "mpact/sim/generic/action_point_manager_base.h"
 #include "mpact/sim/generic/breakpoint_manager.h"
 #include "mpact/sim/generic/component.h"
@@ -39,6 +41,7 @@
 #include "mpact/sim/generic/data_buffer.h"
 #include "mpact/sim/generic/decode_cache.h"
 #include "mpact/sim/generic/decoder_interface.h"
+#include "mpact/sim/generic/register.h"
 #include "mpact/sim/util/memory/cache.h"
 #include "mpact/sim/util/memory/memory_interface.h"
 #include "mpact/sim/util/memory/memory_watcher.h"
@@ -168,6 +171,14 @@ class CheriotTop : public generic::Component, public CheriotDebugInterface {
   // Execute instruction. Returns true if the instruction was executed (or
   // an exception was triggered).
   bool ExecuteInstruction(Instruction* inst);
+  // ExecuteInstruction without the trace: checks pcc, then executes.
+  bool CheckAndExecute(Instruction* inst);
+  // Moves the load and store that the state recorded to trace_memory_.
+  void TakeStateAccesses();
+  // Logs an executed instruction for --trace.
+  void TraceInstruction(const Instruction* inst, bool trapped);
+  // Takes the pending interrupt, and logs it for --trace.
+  void TakeAvailableInterrupt(uint64_t epc);
   // Helper method to step past a breakpoint.
   absl::Status StepPastBreakpoint();
   // Set the pc value.
@@ -204,6 +215,12 @@ class CheriotTop : public generic::Component, public CheriotDebugInterface {
   util::AtomicMemoryOpInterface* atomic_memory_ = nullptr;
   util::TaggedMemoryWatcher* tagged_watcher_ = nullptr;
   util::MemoryWatcher* memory_watcher_ = nullptr;
+  // Set by --trace; trace_memory_ then collects each instruction's accesses.
+  bool trace_ = false;
+  CheriotTraceMemory* trace_memory_ = nullptr;
+  // The architectural registers whose writes --trace logs: c1-c31 and f0-f31.
+  // Writes to x0 and the generic CSR operand are not architectural.
+  absl::flat_hash_set<const generic::RegisterBase*> trace_registers_;
   // Branch trace info - uses a circular buffer. The size is defined by the
   // constant kBranchTraceSize in the .cc file.
   BranchTraceEntry* branch_trace_;

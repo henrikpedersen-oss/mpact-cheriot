@@ -15,6 +15,7 @@
 #include "cheriot/cheriot_top.h"
 
 #include <algorithm>
+#include <any>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
@@ -112,6 +113,7 @@ CheriotTop::~CheriotTop() {
   delete rv_bp_manager_;
   delete cheriot_decode_cache_;
   delete atomic_memory_;
+  delete trace_memory_;
   delete tagged_watcher_;
   delete memory_watcher_;
 }
@@ -121,8 +123,16 @@ void CheriotTop::Initialize() {
   auto* memory = static_cast<util::MemoryInterface*>(state_->tagged_memory());
   tagged_watcher_ = new util::TaggedMemoryWatcher(state_->tagged_memory());
   memory_watcher_ = new util::MemoryWatcher(memory);
-  atomic_memory_ = new util::AtomicMemory(memory_watcher_);
   state_->set_tagged_memory(tagged_watcher_);
+  trace_ = absl::GetFlag(FLAGS_trace);
+  if (trace_) {
+    // While an instruction executes, the state records the core's loads and
+    // stores. The trace memory records those of the atomic memory unit.
+    trace_memory_ = new CheriotTraceMemory(memory_watcher_);
+    atomic_memory_ = new util::AtomicMemory(trace_memory_);
+  } else {
+    atomic_memory_ = new util::AtomicMemory(memory_watcher_);
+  }
   state_->set_atomic_tagged_memory(atomic_memory_);
   pcc_ = static_cast<CheriotRegister*>(
       state_->registers()->at(CheriotState::kPcName));
@@ -186,6 +196,16 @@ void CheriotTop::Initialize() {
     (void)state_->AddRegisterAlias<riscv::RVFpRegister>(reg_name,
                                                         kFRegisterAliases[i]);
   }
+  if (trace_) {
+    for (int i = 0; i < 32; i++) {
+      if (i > 0) {
+        trace_registers_.insert(state_->registers()->at(
+            absl::StrCat(CheriotState::kCregPrefix, i)));
+      }
+      trace_registers_.insert(
+          state_->registers()->at(absl::StrCat(CheriotState::kFregPrefix, i)));
+    }
+  }
   // Branch trace.
   branch_trace_db_ = db_factory_.Allocate<BranchTraceEntry>(kBranchTraceSize);
   branch_trace_ =
@@ -212,6 +232,39 @@ void CheriotTop::ConfigureCache(Cache*& cache, Config<std::string>& config) {
 }
 
 bool CheriotTop::ExecuteInstruction(Instruction* inst) {
+  if (!trace_) return CheckAndExecute(inst);
+  trace_memory_->Clear();
+  // The state records only while the instruction executes, so host accesses
+  // between instructions are neither traced nor held.
+  bool was_tracing = state_->tracing_active();
+  state_->set_tracing_active(true);
+  state_->set_trap_attempted(false);
+  int64_t traps_before = state_->counter_interrupts_taken()->GetValue();
+  bool executed = CheckAndExecute(inst);
+  state_->set_tracing_active(was_tracing);
+  TakeStateAccesses();
+  // A synchronous trap of the instruction, including a pcc fault, is taken
+  // before CheckAndExecute returns; interrupts are taken later.
+  TraceInstruction(
+      inst, state_->counter_interrupts_taken()->GetValue() != traps_before);
+  return executed;
+}
+
+// Moves the load and store that CheriotState recorded to the trace memory.
+void CheriotTop::TakeStateAccesses() {
+  if (state_->load_db() != nullptr) {
+    trace_memory_->Record(/*is_store=*/false, state_->load_address(),
+                          state_->load_db(), state_->load_tags());
+    state_->ReleaseLoad();
+  }
+  if (state_->store_db() != nullptr) {
+    trace_memory_->Record(/*is_store=*/true, state_->store_address(),
+                          state_->store_db(), state_->store_tags());
+    state_->ReleaseStore();
+  }
+}
+
+bool CheriotTop::CheckAndExecute(Instruction* inst) {
   // Check that pcc has tag set.
   if (!pcc_->tag()) {
     state_->HandleCheriRegException(inst, inst->address(),
@@ -233,10 +286,60 @@ bool CheriotTop::ExecuteInstruction(Instruction* inst) {
   // Execute the instruction.
   inst->Execute(nullptr);
   counter_pc_.SetValue(inst->address());
-  if (absl::GetFlag(FLAGS_trace)) {
-    LOG(INFO) << "[" << std::hex << inst->address() << "] " << inst->AsString();
-  }
   return true;
+}
+
+// Logs the instruction and the memory accesses it completed, then either the
+// trap it raised or its writes to architectural registers. CSR writes are not
+// logged, and nothing follows a trap that the trap callback handled.
+void CheriotTop::TraceInstruction(const Instruction* inst, bool trapped) {
+  LOG(INFO) << "[" << std::hex << inst->address() << "] " << inst->AsString();
+  for (const auto& access : trace_memory_->accesses()) {
+    LOG(INFO) << "    " << CheriotTraceMemory::AsString(access);
+  }
+  if (trapped) {
+    const auto& info = state_->interrupt_info_list().back();
+    LOG(INFO) << absl::StrFormat("    trap: mcause 0x%X mtval 0x%08X",
+                                 info.cause, info.tval);
+    return;
+  }
+  // The faulting instruction did not complete its register writes.
+  if (state_->trap_attempted()) return;
+  // A load writes its destination register in its child instruction.
+  for (const Instruction* i = inst; i != nullptr; i = i->child()) {
+    for (int d = 0; d < i->DestinationsSize(); ++d) {
+      auto* operand = i->Destination(d);
+      if (operand == nullptr) continue;
+      std::any object = operand->GetObject();
+      auto* reg = std::any_cast<generic::RegisterBase*>(&object);
+      if (reg == nullptr || !trace_registers_.contains(*reg)) continue;
+      std::string value;
+      if (auto* creg = dynamic_cast<CheriotRegister*>(*reg); creg != nullptr) {
+        // An integer value is a null-derived capability: print the address.
+        value = creg->is_null() ? absl::StrFormat("0x%08X", creg->address())
+                                : creg->AsString();
+      } else if ((*reg)->data_buffer()->size<uint8_t>() == 8) {
+        value =
+            absl::StrFormat("0x%016X", (*reg)->data_buffer()->Get<uint64_t>(0));
+      } else {
+        value =
+            absl::StrFormat("0x%08X", (*reg)->data_buffer()->Get<uint32_t>(0));
+      }
+      LOG(INFO) << "    " << operand->AsString() << " <- " << value;
+    }
+  }
+}
+
+void CheriotTop::TakeAvailableInterrupt(uint64_t epc) {
+  int64_t traps_before = state_->counter_interrupts_taken()->GetValue();
+  state_->TakeAvailableInterrupt(epc);
+  if (!trace_ ||
+      state_->counter_interrupts_taken()->GetValue() == traps_before) {
+    return;
+  }
+  const auto& info = state_->interrupt_info_list().back();
+  LOG(INFO) << absl::StrFormat("[interrupt] mcause 0x%X epc 0x%08X", info.cause,
+                               info.epc);
 }
 
 absl::Status CheriotTop::Halt() {
@@ -354,7 +457,7 @@ absl::StatusOr<int> CheriotTop::Step(int num) {
           epc = state_->branch() ? pcc_->data_buffer()->Get<uint32_t>(0)
                                  : next_pc;
         }
-        state_->TakeAvailableInterrupt(epc);
+        TakeAvailableInterrupt(epc);
       }
     } while (!executed);
     count++;
@@ -457,7 +560,7 @@ absl::Status CheriotTop::Run() {
             epc = state_->branch() ? pcc_->data_buffer()->Get<uint32_t>(0)
                                    : next_pc;
           }
-          state_->TakeAvailableInterrupt(epc);
+          TakeAvailableInterrupt(epc);
         }
       } while (!executed);
       // Update counters.

@@ -432,8 +432,17 @@ class CheriotState : public generic::ArchState {
   void set_store_db(DataBuffer* db) { store_db_ = db; }
   DataBuffer* store_tags() const { return store_tags_; }
   void set_store_tags(DataBuffer* tags) { store_tags_ = tags; }
+  // Drop the recorded load or store and its references.
+  void ReleaseLoad();
+  void ReleaseStore();
+  // Set by Trap() while tracing, before any trap callback can handle it.
+  bool trap_attempted() const { return trap_attempted_; }
+  void set_trap_attempted(bool attempted) { trap_attempted_ = attempted; }
 
  private:
+  // While tracing, the scalar memory methods record an instruction's access.
+  void RecordLoad(uint64_t address, DataBuffer* db, DataBuffer* tags);
+  void RecordStore(uint64_t address, DataBuffer* db, DataBuffer* tags);
   InterruptCode PickInterrupt(uint32_t interrupts);
   // Core version. Expressed as an integer where as version * 100. Thus
   // version 1.0 is 100, and 1.5 is 150. Default is 1.0 (or 100).
@@ -502,6 +511,7 @@ class CheriotState : public generic::ArchState {
   uint64_t store_address_;
   DataBuffer* store_db_ = nullptr;
   DataBuffer* store_tags_ = nullptr;
+  bool trap_attempted_ = false;
 };
 
 // This class implements the source operand interface on top of a capability

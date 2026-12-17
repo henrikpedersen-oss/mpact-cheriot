@@ -56,6 +56,26 @@ cc_test(
 )
 
 cc_test(
+    name = "cheriot_trace_test",
+    size = "small",
+    srcs = ["cheriot_trace_test.cc"],
+    deps = [
+        "//cheriot:cheriot_state",
+        "//cheriot:cheriot_top",
+        "//cheriot:riscv_cheriot_decoder",
+        "@abseil-cpp//absl/base:log_severity",
+        "@abseil-cpp//absl/flags:flag",
+        "@abseil-cpp//absl/log:check",
+        "@abseil-cpp//absl/log:scoped_mock_log",
+        "@abseil-cpp//absl/strings",
+        "@com_google_googletest//:gtest_main",
+        "@mpact-sim//mpact/sim/generic:core",
+        "@mpact-sim//mpact/sim/proto:component_data_cc_proto",
+        "@mpact-sim//mpact/sim/util/memory",
+    ],
+)
+
+cc_test(
     name = "riscv_cheriot_instructions_test",
     size = "small",
     srcs = [

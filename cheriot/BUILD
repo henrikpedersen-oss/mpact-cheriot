@@ -481,9 +481,11 @@ cc_library(
     name = "cheriot_top",
     srcs = [
         "cheriot_top.cc",
+        "cheriot_trace_memory.cc",
     ],
     hdrs = [
         "cheriot_top.h",
+        "cheriot_trace_memory.h",
     ],
     copts = ["-O3"],
     deps = [
@@ -491,6 +493,7 @@ cc_library(
         ":cheriot_state",
         ":riscv_cheriot_isa",
         "@abseil-cpp//absl/container:flat_hash_map",
+        "@abseil-cpp//absl/container:flat_hash_set",
         "@abseil-cpp//absl/flags:flag",
         "@abseil-cpp//absl/functional:any_invocable",
         "@abseil-cpp//absl/functional:bind_front",
